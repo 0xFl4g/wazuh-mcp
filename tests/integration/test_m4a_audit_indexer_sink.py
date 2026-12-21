@@ -10,6 +10,7 @@ the expected tool name lands there.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import subprocess
@@ -20,6 +21,8 @@ from pathlib import Path
 
 import httpx
 import pytest
+
+from wazuh_mcp.wazuh.errors import WazuhError
 
 pytestmark = [pytest.mark.integration]
 
@@ -151,15 +154,20 @@ async def test_audit_events_land_in_indexer(mcp_http_server_indexer_sink, keyclo
     finally:
         await http_client.aclose()
 
-    # Give the batched sink time to flush (configured flush_ms=200, batch=1).
-    await asyncio.sleep(3)
-
+    # Poll: the first write also creates the index, which can outlast a fixed sleep.
     today = datetime.now(UTC).strftime("%Y.%m.%d")
-    resp = await indexer.search(
-        index=f"wazuh-mcp-audit-{today}",
-        query={"query": {"match_all": {}}},
-    )
-    hits = resp.get("hits", {}).get("hits", [])
+    resp: dict = {}
+    hits: list = []
+    for _ in range(60):
+        with contextlib.suppress(WazuhError):  # index may not exist yet
+            resp = await indexer.search(
+                index=f"wazuh-mcp-audit-{today}",
+                query={"query": {"match_all": {}}},
+            )
+            hits = resp.get("hits", {}).get("hits", [])
+        if hits:
+            break
+        await asyncio.sleep(0.5)
     assert len(hits) >= 1, f"no audit docs landed in wazuh-mcp-audit-{today}; got: {resp}"
     tools_seen = {h.get("_source", {}).get("tool") for h in hits}
     assert "alerts.search_alerts" in tools_seen, (

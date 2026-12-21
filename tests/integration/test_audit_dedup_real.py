@@ -19,7 +19,7 @@ import asyncio
 import contextlib
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -120,6 +120,27 @@ async def _count_docs(indexer: Any, prefix: str) -> int:
     return len(hits)
 
 
+async def _wait_for(probe: Callable[[], Awaitable[int]], expected: int) -> int:
+    """Poll until probe() reaches expected; return the last value either way.
+
+    A cold indexer can take longer than any fixed sleep to install the
+    template and create the first index.
+    """
+    value = await probe()
+    for _ in range(120):
+        if value >= expected:
+            break
+        await asyncio.sleep(0.25)
+        value = await probe()
+    return value
+
+
+async def _doc_version(indexer: Any, prefix: str, event_id: str) -> int:
+    """Number of writes that landed on this _id (0 if absent)."""
+    resp = await indexer._client.get(f"/{_today_index(prefix)}/_doc/{event_id}")  # deliberate
+    return resp.json().get("_version", 0) if resp.status_code == 200 else 0
+
+
 @pytest.mark.asyncio
 async def test_same_event_id_dedupes_to_one_doc(
     indexer_sink: WazuhIndexerSink, indexer: Any
@@ -127,9 +148,11 @@ async def test_same_event_id_dedupes_to_one_doc(
     """50 emits with the same event_id -> exactly 1 document in the index."""
     for _ in range(50):
         indexer_sink.submit(_event("forced-id-A"))
-    # Wait for the batched sink to flush (flush_ms=200) AND OpenSearch refresh (1s default).
-    await asyncio.sleep(2.0)
-    count = await _count_docs(indexer, indexer_sink._prefix)  # deliberate private access
+    prefix = indexer_sink._prefix  # deliberate private access
+    # All 50 writes must land before counting, or a late duplicate would be missed.
+    writes = await _wait_for(lambda: _doc_version(indexer, prefix, "forced-id-A"), 50)
+    assert writes >= 50, f"expected 50 writes to the same _id, got {writes}"
+    count = await _wait_for(lambda: _count_docs(indexer, prefix), 1)
     assert count == 1, f"expected 1 doc with deduped event_id, got {count}"
 
 
@@ -140,8 +163,8 @@ async def test_distinct_event_ids_produce_distinct_docs(
     """50 emits with distinct event_ids -> 50 docs."""
     for _ in range(50):
         indexer_sink.submit(_event(str(uuid.uuid4())))
-    await asyncio.sleep(2.0)
-    count = await _count_docs(indexer, indexer_sink._prefix)  # deliberate private access
+    prefix = indexer_sink._prefix  # deliberate private access
+    count = await _wait_for(lambda: _count_docs(indexer, prefix), 50)
     assert count == 50, f"expected 50 distinct docs, got {count}"
 
 
@@ -150,9 +173,10 @@ async def test_request_id_is_queryable(indexer_sink: WazuhIndexerSink, indexer: 
     """Events tagged with request_id can be retrieved via term query on that field."""
     indexer_sink.submit(_event(str(uuid.uuid4()), request_id="rpc-find-me"))
     indexer_sink.submit(_event(str(uuid.uuid4()), request_id="rpc-other"))
-    await asyncio.sleep(2.0)
+    prefix = indexer_sink._prefix  # deliberate private access
+    await _wait_for(lambda: _count_docs(indexer, prefix), 2)
 
-    today_idx = _today_index(indexer_sink._prefix)  # deliberate private access
+    today_idx = _today_index(prefix)
     resp = await indexer.search(
         index=today_idx,
         query={"query": {"term": {"request_id": "rpc-find-me"}}},
@@ -168,6 +192,8 @@ async def test_dedup_survives_simulated_retry(indexer_sink: WazuhIndexerSink, in
     eid = "retry-target"
     for _ in range(5):
         indexer_sink.submit(_event(eid))
-    await asyncio.sleep(2.0)
-    count = await _count_docs(indexer, indexer_sink._prefix)  # deliberate private access
+    prefix = indexer_sink._prefix  # deliberate private access
+    writes = await _wait_for(lambda: _doc_version(indexer, prefix, eid), 5)
+    assert writes >= 5, f"expected 5 writes to the same _id, got {writes}"
+    count = await _wait_for(lambda: _count_docs(indexer, prefix), 1)
     assert count == 1, f"expected 1 doc after 5 same-event_id submits, got {count}"
