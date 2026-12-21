@@ -38,7 +38,7 @@ secretGroup = 1
 # 2. Integration-log artifacts — Vault dev-mode prints a fresh unseal key
 #    per startup; Keycloak demo realm issues test-user JWTs. Both leak into
 #    compose.log (uploaded as a CI artifact for debugging).
-[allowlist]
+[[allowlists]]
 description = "Test-fixture creds in source + transient artifacts in integration logs"
 regexes = [
   # Wazuh manager test password (wazuh-wui:MCPmcp12345!) used across
@@ -50,9 +50,7 @@ regexes = [
   '''test-client-secret(?:-tenant-b)?''',
   '''alicepw''',
   '''bobpw''',
-  # Vault dev-mode prints a fresh random unseal key + the literal
-  # 'test-root-token' on every startup. Both leak into compose.log.
-  '''Unseal Key:\s+[A-Za-z0-9+/=]{40,}''',
+  # Vault dev-mode prints the literal 'test-root-token' on every startup.
   '''Root Token:\s+test-root-token''',
   # Keycloak demo realm tokens visible in compose logs (issued for
   # the test user; expire in 5min, no reuse value).
@@ -74,3 +72,11 @@ paths = [
   # CI/dev fixture path.
   '''docker/config/wazuh_indexer_ssl_certs/.*\.(pem|key)''',
 ]
+
+# Vault dev-mode prints a fresh random unseal key per container into compose.log.
+# Matched on the line: the default target is the bare key, which never contains
+# the "Unseal Key:" label.
+[[allowlists]]
+description = "Vault dev-mode unseal key in integration logs"
+regexTarget = "line"
+regexes = ['''Unseal Key:\s+[A-Za-z0-9+/=]{40,}''']
