@@ -2,8 +2,8 @@ apiVersion: v2
 name: wazuh-mcp
 description: Model Context Protocol server exposing Wazuh as tools for Claude
 type: application
-version: 0.1.1
-appVersion: "1.2.1"
+version: 0.1.2
+appVersion: "1.2.2"
 keywords:
   - mcp
   - wazuh
