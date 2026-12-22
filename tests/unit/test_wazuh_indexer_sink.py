@@ -77,3 +77,34 @@ async def test_template_index_patterns_use_configured_prefix() -> None:
     props = body["template"]["mappings"]["properties"]
     for required in ("timestamp", "tool", "tenant", "outcome"):
         assert required in props, f"missing mapping property {required!r}"
+
+
+@pytest.mark.asyncio
+async def test_stop_sends_buffered_events_without_waiting_for_flush() -> None:
+    pool = _FakePool()
+    sink = WazuhIndexerSink(pool=pool, tenant_id="t1", batch=100, flush_ms=60_000)
+    await sink.start()
+    sink.submit({"n": 1})
+    await asyncio.sleep(0.05)  # event leaves the queue and sits in the batch
+    await asyncio.wait_for(sink.stop(), timeout=2)
+    assert pool.client.bulk.await_count == 1
+    assert '{"n": 1}' in pool.client.bulk.await_args.kwargs["body"]
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_in_flight_batch() -> None:
+    completed: list[str] = []
+
+    async def slow_bulk(*, body: str) -> dict[str, bool]:
+        await asyncio.sleep(0.3)
+        completed.append(body)
+        return {"errors": False}
+
+    pool = _FakePool()
+    pool.client.bulk = slow_bulk
+    sink = WazuhIndexerSink(pool=pool, tenant_id="t1", batch=1, flush_ms=10)
+    await sink.start()
+    sink.submit({"n": 1})
+    await asyncio.sleep(0.1)  # bulk request is in flight
+    await sink.stop()
+    assert len(completed) == 1

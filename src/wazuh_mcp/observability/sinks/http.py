@@ -9,7 +9,7 @@ so HttpSink implements its own loop.
 IMPORTANT: this overrides _drain_loop, so it must honor the same
 invariants the base's _drain_loop enforces:
 - exit when _stop.is_set() AND queue empty AND buf empty
-- task_done() after every queue.get()
+- task_done() once per queue.get(), only after the batch is sent or dropped
 - use self._safe_record_drop, never self._record_drop
 - interruptible backoff via _stop.wait()
 """
@@ -54,18 +54,22 @@ class HttpSink(QueuedSink):
             deadline = asyncio.get_running_loop().time() + self._flush_s
             while len(buf) < self._batch:
                 remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
+                # On shutdown flush now: flush_ms may exceed the shutdown timeout.
+                if remaining <= 0 or (self._stop.is_set() and self._queue.empty()):
                     break
                 try:
-                    ev = await asyncio.wait_for(self._queue.get(), timeout=remaining)
+                    # Short poll so a _stop during the wait is noticed.
+                    ev = await asyncio.wait_for(self._queue.get(), timeout=min(remaining, 0.1))
                 except TimeoutError:
-                    break
-                try:
-                    buf.append(ev)
-                finally:
-                    self._queue.task_done()
+                    continue
+                buf.append(ev)
             if buf:
-                await self._send_with_retry(buf)
+                try:
+                    await self._send_with_retry(buf)
+                finally:
+                    # Only now: stop() cancels this task once queue.join() returns.
+                    for _ in buf:
+                        self._queue.task_done()
                 buf = []
 
     async def _send_with_retry(self, events: list[dict[str, Any]]) -> None:
